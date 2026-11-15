@@ -1,0 +1,12 @@
+{
+  "name": "lontra-sat",
+  "version": "1.0.0",
+  "description": "Sistema de comunicacao e internet via satelite - Corporacao Engecema",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}
