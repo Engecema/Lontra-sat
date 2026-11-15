@@ -1,0 +1,29 @@
+# Variáveis de ambiente e segredos locais
+.env
+.env.*
+!.env.example
+
+# Chaves criptográficas e certificados TLS
+*.key
+*.crt
+*.pem
+*.p12
+master.key
+
+# Dados locais e configurações de tempo de execução
+config/*.json
+data/
+logs/
+*.log
+
+# Dependências e builds
+node_modules/
+__pycache__/
+*.pyc
+dist/
+build/
+
+# Arquivos temporários e de sistema
+.DS_Store
+Thumbs.db
+*.bak
