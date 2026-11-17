@@ -1,21 +1,20 @@
 # Lontra Sat — Corporação Engecema
 
-Infraestrutura completa de comunicação, telemetria e conectividade via satélite desenvolvida do zero pela **Corporação Engecema**, projetada para operar de forma nativa e integrada ao ecossistema **XIQI OS (x86_64)**.
+Plataforma web leve de comunicação, telemetria RF e monitoramento de rede via satélite desenvolvida pela **Corporação Engecema**, otimizada para execução nativa no navegador do ecossistema **XIQI OS**.
 
 ## Arquitetura do Projeto
 
-- **`rf-link/`**: Motor de cálculo de *Link Budget* para enlaces via satélite (Bandas C, Ku, Ka e L), perda no espaço livre (FSPL), ganho de antena parabólica, EIRP, relação portadora-ruído ($C/N_0$), atenuação por chuva e capacidade máxima de transmissão (Mbps).
-- **`gateway/`**: Servidor Node.js / Express para roteamento IP via satélite, controle de latência orbital, gerenciamento de banda (QoS), fila de pacotes e API de telemetria em tempo real.
-- **`ground-station/`**: Painel web ultraleve da Estação Terrestre (Ground Station) com rastreamento orbital, medidores de sinal (SNR / EIRP), simulador de enlace e diagnóstico de rede integrado ao **XIQI OS**.
+- **`src/` (Vite + React + TypeScript + Tailwind CSS):** Interface da Estação Terrestre com autenticação corporativa, simulador orbital LEO/MEO/GEO, gráfico de telemetria em tempo real, diagrama vetorial orbital, matriz ACM DVB-S2X, diagnóstico de gateway IP e auditoria de segurança.
+- **`rf-link/`:** Motor de cálculo de *Link Budget* para enlaces via satélite (Bandas L, C, Ku e Ka), perda no espaço livre (FSPL), ganho de antena parabólica, EIRP, relação portadora-ruído ($C/N_0$), atenuação por chuva, desvio Doppler e capacidade máxima (Shannon).
+- **`server.js` (Node.js / Express):** Gateway de API, roteamento estático em produção, middleware Vite em desenvolvimento, autenticação scrypt, proteção CSRF e persistência local em JSON (`./config/`).
 
 ## Diretrizes Técnicas e de Segurança
 
-- **Zero Dependências Externas Críticas:** O painel e a API devem operar localmente no servidor sem depender de serviços externos de terceiros.
-- **Segurança Estrita:** Proibido o uso de `localStorage`, `sessionStorage`, `eval()` ou `Function()` no front-end. Proibido senhas, tokens ou chaves criptográficas fixas no código-fonte.
-- **Persistência Segura:** Configurações, logs de telemetria e perfis devem ser gravados exclusivamente no disco do servidor em diretório protegido (`/opt/lontra-sat/config/` ou `./config/`).
-- **Compatibilidade XIQI OS:** Interface responsiva, leve e preparada para ser executada como aplicativo nativo dentro do **XIQI OS**.
+- **Zero Dependências Externas Críticas:** O painel e a API operam integralmente no servidor local sem depender de CDNs, fontes externas ou serviços de terceiros.
+- **Segurança Estrita:** Zero uso de `localStorage`, `sessionStorage`, `eval()` ou `Function()` no cliente; sessões protegidas com `HttpOnly`, CSRF e limitação de tentativas.
+- **Compatibilidade XIQI OS:** Interface limpa, responsiva e de baixo consumo de memória e CPU para o navegador **XIQI OS**.
 
 ## Organização
 
 - **Proprietário:** Corporação Engecema
-- **Sistema Operacional Base:** XIQI OS (Alpine Linux Core x86_64)
+- **Ecossistema Alvo:** Navegador XIQI OS

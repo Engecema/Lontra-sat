@@ -18,6 +18,8 @@ const AUDIT_FILE = path.join(CONFIG_DIR, 'audit-log.json');
 
 const MAX_HISTORY_ITEMS = 50;
 const MAX_AUDIT_ITEMS = 120;
+const MAX_SESSIONS_PER_USER = 5;
+const MAX_RATE_ENTRIES = 10000;
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 horas
 const INVITE_TTL_MS = 15 * 60 * 1000; // 15 minutos
 const AUTH_WINDOW_MS = 15 * 60 * 1000; // 15 minutos
@@ -25,8 +27,11 @@ const MAX_AUTH_FAILURES = 5;
 const GLOBAL_RATE_WINDOW_MS = 60 * 1000; // 1 minuto
 const GLOBAL_RATE_MAX = 240;
 
-const DUMMY_SALT = '00112233445566778899aabbccddeeff';
-const DUMMY_HASH = crypto.scryptSync('lontra-sat-timing-guard', DUMMY_SALT, 64).toString('hex');
+// Guarda criptográfica efêmera gerada em tempo de execução para mitigar enumeração por tempo
+const TIMING_GUARD_SALT = crypto.randomBytes(16).toString('hex');
+const TIMING_GUARD_HASH = crypto
+  .scryptSync(crypto.randomBytes(32).toString('hex'), TIMING_GUARD_SALT, 64)
+  .toString('hex');
 
 let lastActiveLink = calculateLinkBudget();
 
@@ -34,6 +39,19 @@ let lastActiveLink = calculateLinkBudget();
 const sessionsMap = new Map();
 const authFailuresMap = new Map();
 const globalRateMap = new Map();
+const fileLocks = new Map();
+
+function withFileLock(filePath, fn) {
+  const previous = fileLocks.get(filePath) || Promise.resolve();
+  const next = previous.then(fn, fn);
+  const cleanup = next.finally(() => {
+    if (fileLocks.get(filePath) === cleanup) {
+      fileLocks.delete(filePath);
+    }
+  });
+  fileLocks.set(filePath, cleanup);
+  return next;
+}
 
 function ensureConfigStorageSync() {
   if (!fs.existsSync(CONFIG_DIR)) {
@@ -53,20 +71,22 @@ async function readJsonArray(filePath) {
     const raw = await fsp.readFile(filePath, 'utf8');
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
-  } catch (err) {
+  } catch {
     return [];
   }
 }
 
-async function writeJsonArray(filePath, items, maxItems) {
+async function writeJsonArrayAtomic(filePath, items, maxItems) {
   ensureConfigStorageSync();
   const safeItems = Array.isArray(items)
     ? (typeof maxItems === 'number' ? items.slice(0, maxItems) : items)
     : [];
-  await fsp.writeFile(filePath, JSON.stringify(safeItems, null, 2) + '\n', {
+  const tmpPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  await fsp.writeFile(tmpPath, JSON.stringify(safeItems, null, 2) + '\n', {
     encoding: 'utf8',
     mode: 0o600
   });
+  await fsp.rename(tmpPath, filePath);
   return safeItems;
 }
 
@@ -74,19 +94,33 @@ function sha256Hex(value) {
   return crypto.createHash('sha256').update(String(value)).digest('hex');
 }
 
-function hashSecret(secret, saltHex) {
-  return crypto.scryptSync(String(secret), String(saltHex), 64).toString('hex');
+function hashSecretAsync(secret, saltHex) {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(String(secret), String(saltHex), 64, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey.toString('hex'));
+    });
+  });
 }
 
-function verifySecret(secret, saltHex, expectedHex) {
+async function verifySecretAsync(secret, saltHex, expectedHex) {
   try {
-    const computed = Buffer.from(hashSecret(secret, saltHex), 'hex');
+    const derivedHex = await hashSecretAsync(secret, saltHex);
+    const computed = Buffer.from(derivedHex, 'hex');
     const expected = Buffer.from(String(expectedHex), 'hex');
-    if (computed.length !== expected.length) return false;
+    if (computed.length === 0 || computed.length !== expected.length) return false;
     return crypto.timingSafeEqual(computed, expected);
-  } catch (err) {
+  } catch {
     return false;
   }
+}
+
+function timingSafeCompareStrings(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 function generateRecoveryKey() {
@@ -106,12 +140,17 @@ function generateInviteCode() {
   ].join('-');
 }
 
+function sanitizeLogText(value, maxLen = 160) {
+  if (typeof value !== 'string') return '';
+  return value
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
 function getClientIp(req) {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim().length > 0) {
-    return fwd.split(',')[0].trim();
-  }
-  return req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : 'unknown';
+  const rawIp = req.ip || (req.socket && req.socket.remoteAddress) || 'unknown';
+  return sanitizeLogText(String(rawIp), 64);
 }
 
 function hasUnsafeKeys(obj, depth = 0) {
@@ -119,16 +158,22 @@ function hasUnsafeKeys(obj, depth = 0) {
   if (Array.isArray(obj)) {
     return obj.some((item) => hasUnsafeKeys(item, depth + 1));
   }
-  const forbidden = ['__proto__', 'constructor', 'prototype'];
+  const forbidden = new Set(['__proto__', 'constructor', 'prototype']);
   for (const key of Object.keys(obj)) {
-    if (forbidden.includes(key)) return true;
+    if (forbidden.has(key)) return true;
     if (hasUnsafeKeys(obj[key], depth + 1)) return true;
   }
   return false;
 }
 
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 function parseCookies(cookieHeader) {
-  const result = {};
+  const result = Object.create(null);
   if (typeof cookieHeader !== 'string' || !cookieHeader) return result;
   const parts = cookieHeader.split(';');
   for (const part of parts) {
@@ -139,7 +184,7 @@ function parseCookies(cookieHeader) {
     if (key && key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
       try {
         result[key] = decodeURIComponent(val);
-      } catch (err) {
+      } catch {
         result[key] = val;
       }
     }
@@ -173,48 +218,83 @@ function validatePasswordStrength(password) {
   return null;
 }
 
+function pruneMapIfNeeded(map, windowMs, timestampField) {
+  const now = Date.now();
+  if (map.size < MAX_RATE_ENTRIES) return;
+  for (const [k, v] of map.entries()) {
+    if (now - v[timestampField] > windowMs) {
+      map.delete(k);
+    }
+  }
+  if (map.size >= MAX_RATE_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+}
+
 async function logAuditEvent(eventType, detail, req, username) {
-  const entries = await readJsonArray(AUDIT_FILE);
-  entries.unshift({
-    id: crypto.randomUUID(),
-    timestamp: new Date().toISOString(),
-    eventType,
-    username: username || 'anonimo',
-    ip: req ? getClientIp(req) : 'sistema',
-    detail
+  await withFileLock(AUDIT_FILE, async () => {
+    const entries = await readJsonArray(AUDIT_FILE);
+    entries.unshift({
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      eventType: sanitizeLogText(eventType, 48),
+      username: sanitizeLogText(username || 'anonimo', 64) || 'anonimo',
+      ip: req ? getClientIp(req) : 'sistema',
+      detail: sanitizeLogText(detail, 240)
+    });
+    await writeJsonArrayAtomic(AUDIT_FILE, entries, MAX_AUDIT_ITEMS);
   });
-  await writeJsonArray(AUDIT_FILE, entries, MAX_AUDIT_ITEMS);
 }
 
 async function loadSessionsFromDisk() {
-  const saved = await readJsonArray(SESSIONS_FILE);
-  const now = Date.now();
-  const valid = [];
-  for (const s of saved) {
-    if (s && s.tokenHash && s.expiresAt > now) {
-      sessionsMap.set(s.tokenHash, s);
-      valid.push(s);
+  await withFileLock(SESSIONS_FILE, async () => {
+    const saved = await readJsonArray(SESSIONS_FILE);
+    const now = Date.now();
+    const valid = [];
+    for (const s of saved) {
+      if (s && s.tokenHash && s.expiresAt > now) {
+        sessionsMap.set(s.tokenHash, s);
+        valid.push(s);
+      }
     }
-  }
-  if (valid.length !== saved.length) {
-    await writeJsonArray(SESSIONS_FILE, valid);
-  }
+    if (valid.length !== saved.length) {
+      await writeJsonArrayAtomic(SESSIONS_FILE, valid);
+    }
+  });
 }
 
 async function persistSessions() {
-  const now = Date.now();
-  const active = [];
-  for (const [hash, s] of sessionsMap.entries()) {
-    if (s.expiresAt > now) {
-      active.push(s);
-    } else {
-      sessionsMap.delete(hash);
+  await withFileLock(SESSIONS_FILE, async () => {
+    const now = Date.now();
+    const active = [];
+    for (const [hash, s] of sessionsMap.entries()) {
+      if (s.expiresAt > now) {
+        active.push(s);
+      } else {
+        sessionsMap.delete(hash);
+      }
     }
-  }
-  await writeJsonArray(SESSIONS_FILE, active);
+    await writeJsonArrayAtomic(SESSIONS_FILE, active);
+  });
 }
 
 async function createSessionForUser(user, req, res) {
+  // Limitar sessões simultâneas por usuário para prevenir abuso de memória/sessão
+  const userSessions = [];
+  for (const [hash, s] of sessionsMap.entries()) {
+    if (s.userId === user.id) {
+      userSessions.push({ hash, createdAt: s.createdAt });
+    }
+  }
+  if (userSessions.length >= MAX_SESSIONS_PER_USER) {
+    userSessions.sort((a, b) => a.createdAt - b.createdAt);
+    const excess = userSessions.length - MAX_SESSIONS_PER_USER + 1;
+    for (let i = 0; i < excess; i++) {
+      sessionsMap.delete(userSessions[i].hash);
+    }
+  }
+
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = sha256Hex(rawToken);
   const csrfToken = crypto.randomBytes(24).toString('hex');
@@ -280,8 +360,14 @@ function getSessionFromRequest(req) {
   return { session, tokenHash, authSource };
 }
 
-function checkAuthRateLimit(ip, identifier) {
-  const key = `${ip}:${identifier || 'global'}`;
+function verifyCsrfIfCookie(req, found) {
+  if (!found || found.authSource !== 'cookie') return true;
+  if (req.method === 'GET' || req.method === 'HEAD') return true;
+  const csrfHeader = req.headers['x-csrf-token'];
+  return timingSafeCompareStrings(csrfHeader, found.session.csrfToken);
+}
+
+function checkRateKey(key) {
   const now = Date.now();
   const rec = authFailuresMap.get(key);
   if (!rec) return { blocked: false, retryAfterSec: 0 };
@@ -298,8 +384,23 @@ function checkAuthRateLimit(ip, identifier) {
   return { blocked: false, retryAfterSec: 0 };
 }
 
-function recordAuthFailure(ip, identifier) {
-  const key = `${ip}:${identifier || 'global'}`;
+function checkAuthRateLimit(ip, identifier) {
+  const ipKey = `ip:${ip}:${identifier || 'global'}`;
+  const acctKey = identifier ? `acct:${identifier}` : null;
+
+  const ipRate = checkRateKey(ipKey);
+  if (ipRate.blocked) return ipRate;
+
+  if (acctKey) {
+    const acctRate = checkRateKey(acctKey);
+    if (acctRate.blocked) return acctRate;
+  }
+
+  return { blocked: false, retryAfterSec: 0 };
+}
+
+function bumpRateKey(key) {
+  pruneMapIfNeeded(authFailuresMap, AUTH_WINDOW_MS, 'firstFailureAt');
   const now = Date.now();
   const rec = authFailuresMap.get(key);
   if (!rec || now - rec.firstFailureAt > AUTH_WINDOW_MS) {
@@ -309,8 +410,18 @@ function recordAuthFailure(ip, identifier) {
   }
 }
 
+function recordAuthFailure(ip, identifier) {
+  bumpRateKey(`ip:${ip}:${identifier || 'global'}`);
+  if (identifier) {
+    bumpRateKey(`acct:${identifier}`);
+  }
+}
+
 function clearAuthFailures(ip, identifier) {
-  authFailuresMap.delete(`${ip}:${identifier || 'global'}`);
+  authFailuresMap.delete(`ip:${ip}:${identifier || 'global'}`);
+  if (identifier) {
+    authFailuresMap.delete(`acct:${identifier}`);
+  }
 }
 
 function requireAuth(req, res, next) {
@@ -319,16 +430,8 @@ function requireAuth(req, res, next) {
     return res.status(401).json({ ok: false, error: 'Autenticação necessária.' });
   }
 
-  // Proteção CSRF para rotas mutáveis quando autenticadas via cookie
-  if (req.method !== 'GET' && req.method !== 'HEAD' && found.authSource === 'cookie') {
-    const csrfHeader = req.headers['x-csrf-token'];
-    if (
-      typeof csrfHeader !== 'string' ||
-      csrfHeader.length !== found.session.csrfToken.length ||
-      !crypto.timingSafeEqual(Buffer.from(csrfHeader), Buffer.from(found.session.csrfToken))
-    ) {
-      return res.status(403).json({ ok: false, error: 'Token CSRF inválido ou ausente.' });
-    }
+  if (!verifyCsrfIfCookie(req, found)) {
+    return res.status(403).json({ ok: false, error: 'Token CSRF inválido ou ausente.' });
   }
 
   req.auth = found.session;
@@ -368,21 +471,34 @@ function buildHistoryRecord(result, actorUsername) {
 }
 
 ensureConfigStorageSync();
-loadSessionsFromDisk();
+void loadSessionsFromDisk();
 
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '32kb' }));
+app.use(express.json({ limit: '32kb', strict: true }));
+
+// Tratamento seguro para JSON malformado
+app.use((err, req, res, next) => {
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ ok: false, error: 'JSON inválido na requisição.' });
+  }
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ ok: false, error: 'Carga de requisição excede o limite permitido.' });
+  }
+  return next(err);
+});
 
 // Cabeçalhos de segurança rígidos XIQI OS
 app.use((req, res, next) => {
+  const isProd = process.env.NODE_ENV === 'production';
+  const scriptPolicy = isProd ? "script-src 'self'" : "script-src 'self' 'unsafe-inline'";
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('X-XSS-Protection', '0');
   res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self';"
+    `default-src 'self'; ${scriptPolicy}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self';`
   );
   if (req.path.startsWith('/api/')) {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
@@ -394,28 +510,41 @@ app.use((req, res, next) => {
 app.use('/api/', (req, res, next) => {
   const ip = getClientIp(req);
   const now = Date.now();
+  pruneMapIfNeeded(globalRateMap, GLOBAL_RATE_WINDOW_MS, 'windowStart');
   const bucket = globalRateMap.get(ip);
   if (!bucket || now - bucket.windowStart > GLOBAL_RATE_WINDOW_MS) {
     globalRateMap.set(ip, { count: 1, windowStart: now });
   } else {
     bucket.count += 1;
     if (bucket.count > GLOBAL_RATE_MAX) {
-      return res.status(429).json({ ok: false, error: 'Limite de requisições excedido. Aguarde alguns segundos.' });
+      return res.status(429).json({
+        ok: false,
+        error: 'Limite de requisições excedido. Aguarde alguns segundos.'
+      });
     }
   }
   next();
 });
 
-// Proteção contra poluição de protótipo em payloads JSON
-app.use((req, res, next) => {
+// Exigir JSON e proteção contra poluição de protótipo em rotas mutáveis da API
+app.use('/api/', (req, res, next) => {
+  if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH') {
+    if (req.headers['content-length'] && Number(req.headers['content-length']) > 0) {
+      if (!req.is('application/json')) {
+        return res.status(415).json({ ok: false, error: 'Tipo de conteúdo deve ser application/json.' });
+      }
+      if (!isPlainObject(req.body)) {
+        return res.status(400).json({ ok: false, error: 'Corpo JSON deve ser um objeto válido.' });
+      }
+    }
+  }
   if (req.body && typeof req.body === 'object' && hasUnsafeKeys(req.body)) {
-    return res.status(400).json({ ok: false, error: 'Carga JSON rejeitada por política de segurança.' });
+    return res.status(400).json({
+      ok: false,
+      error: 'Carga JSON rejeitada por política de segurança.'
+    });
   }
   next();
-});
-
-app.get('/', (req, res) => {
-  res.sendFile(path.join(__dirname, 'index.html'));
 });
 
 // ==================== AUTENTICAÇÃO & SEGURANÇA ====================
@@ -455,16 +584,22 @@ app.post('/api/auth/register-admin', async (req, res) => {
   const rate = checkAuthRateLimit(ip, 'register-admin');
   if (rate.blocked) {
     res.setHeader('Retry-After', String(rate.retryAfterSec));
-    return res.status(429).json({ ok: false, error: 'Muitas tentativas. Aguarde antes de tentar novamente.' });
+    return res.status(429).json({
+      ok: false,
+      error: 'Muitas tentativas. Aguarde antes de tentar novamente.'
+    });
   }
 
-  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const body = isPlainObject(req.body) ? req.body : {};
   const username = validateUsername(body.username);
   const email = validateEmail(body.email);
   const passwordError = validatePasswordStrength(body.password);
 
   if (!username) {
-    return res.status(400).json({ ok: false, error: 'Usuário inválido (use 3 a 32 caracteres: letras, números, ., _ ou -).' });
+    return res.status(400).json({
+      ok: false,
+      error: 'Usuário inválido (use 3 a 32 caracteres: letras, números, ., _ ou -).'
+    });
   }
   if (!email) {
     return res.status(400).json({ ok: false, error: 'E-mail corporativo inválido.' });
@@ -473,92 +608,149 @@ app.post('/api/auth/register-admin', async (req, res) => {
     return res.status(400).json({ ok: false, error: passwordError });
   }
 
-  const users = await readJsonArray(USERS_FILE);
-  const hasAdmin = users.some((u) => u.role === 'admin');
+  const outcome = await withFileLock(USERS_FILE, async () => {
+    const users = await readJsonArray(USERS_FILE);
+    const hasAdmin = users.some((u) => u.role === 'admin');
 
-  let authorizedBy = 'bootstrap-inicial';
-  if (hasAdmin) {
-    const found = getSessionFromRequest(req);
-    const isAdminSession = found && found.session.role === 'admin';
+    let authorizedBy = 'bootstrap-inicial';
+    if (hasAdmin) {
+      const found = getSessionFromRequest(req);
+      const isAdminSession = found && found.session.role === 'admin';
 
-    if (isAdminSession) {
-      authorizedBy = `admin:${found.session.username}`;
-    } else {
-      const inviteCode = typeof body.inviteCode === 'string' ? body.inviteCode.trim().toUpperCase() : '';
-      if (!inviteCode) {
-        recordAuthFailure(ip, 'register-admin');
-        await logAuditEvent('REGISTER_ADMIN_BLOCKED', 'Tentativa de cadastro admin sem convite ou sessão admin', req, username);
-        return res.status(403).json({
-          ok: false,
-          error: 'Já existe um administrador configurado. Informe um código de convite emitido por um administrador.'
+      if (isAdminSession) {
+        if (!verifyCsrfIfCookie(req, found)) {
+          return { status: 403, error: 'Token CSRF inválido ou ausente.' };
+        }
+        authorizedBy = `admin:${found.session.username}`;
+      } else {
+        const inviteCode =
+          typeof body.inviteCode === 'string' ? body.inviteCode.trim().toUpperCase() : '';
+        if (!inviteCode || inviteCode.length > 64) {
+          recordAuthFailure(ip, 'register-admin');
+          await logAuditEvent(
+            'REGISTER_ADMIN_BLOCKED',
+            'Tentativa de cadastro admin sem convite ou sessão admin',
+            req,
+            username
+          );
+          return {
+            status: 403,
+            error:
+              'Já existe um administrador configurado. Informe um código de convite emitido por um administrador.'
+          };
+        }
+
+        const inviteCheck = await withFileLock(INVITES_FILE, async () => {
+          const invites = await readJsonArray(INVITES_FILE);
+          const now = Date.now();
+          const validInvites = invites.filter((inv) => inv.expiresAt > now);
+          let matchedIdx = -1;
+          for (let i = 0; i < validInvites.length; i++) {
+            const match = await verifySecretAsync(
+              inviteCode,
+              validInvites[i].codeSalt,
+              validInvites[i].codeHash
+            );
+            if (match) {
+              matchedIdx = i;
+              break;
+            }
+          }
+          if (matchedIdx === -1) {
+            return { matched: false };
+          }
+          const createdBy = validInvites[matchedIdx].createdBy;
+          validInvites.splice(matchedIdx, 1); // Uso único
+          await writeJsonArrayAtomic(INVITES_FILE, validInvites);
+          return { matched: true, createdBy };
         });
+
+        if (!inviteCheck.matched) {
+          recordAuthFailure(ip, 'register-admin');
+          await logAuditEvent(
+            'INVALID_INVITE',
+            'Código de convite admin inválido ou expirado',
+            req,
+            username
+          );
+          return { status: 403, error: 'Código de convite inválido ou expirado.' };
+        }
+
+        authorizedBy = `convite:${inviteCheck.createdBy}`;
       }
-
-      const invites = await readJsonArray(INVITES_FILE);
-      const now = Date.now();
-      const validInvites = invites.filter((inv) => inv.expiresAt > now);
-      const matchedIdx = validInvites.findIndex((inv) => verifySecret(inviteCode, inv.codeSalt, inv.codeHash));
-
-      if (matchedIdx === -1) {
-        recordAuthFailure(ip, 'register-admin');
-        await logAuditEvent('INVALID_INVITE', 'Código de convite admin inválido ou expirado', req, username);
-        return res.status(403).json({ ok: false, error: 'Código de convite inválido ou expirado.' });
-      }
-
-      authorizedBy = `convite:${validInvites[matchedIdx].createdBy}`;
-      validInvites.splice(matchedIdx, 1); // Uso único
-      await writeJsonArray(INVITES_FILE, validInvites);
     }
+
+    if (users.some((u) => u.username === username || u.email === email)) {
+      return { status: 409, error: 'Usuário ou e-mail já cadastrado.' };
+    }
+
+    const passwordSalt = crypto.randomBytes(16).toString('hex');
+    const passwordHash = await hashSecretAsync(body.password, passwordSalt);
+    const recoveryKey = generateRecoveryKey();
+    const recoverySalt = crypto.randomBytes(16).toString('hex');
+    const recoveryHash = await hashSecretAsync(recoveryKey, recoverySalt);
+
+    const newUser = {
+      id: crypto.randomUUID(),
+      username,
+      email,
+      role: 'admin',
+      passwordSalt,
+      passwordHash,
+      recoverySalt,
+      recoveryHash,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+
+    users.push(newUser);
+    await writeJsonArrayAtomic(USERS_FILE, users);
+    return { status: 201, newUser, recoveryKey, authorizedBy };
+  });
+
+  if (outcome.error) {
+    return res.status(outcome.status).json({ ok: false, error: outcome.error });
   }
 
-  if (users.some((u) => u.username === username || u.email === email)) {
-    return res.status(409).json({ ok: false, error: 'Usuário ou e-mail já cadastrado.' });
-  }
-
-  const passwordSalt = crypto.randomBytes(16).toString('hex');
-  const passwordHash = hashSecret(body.password, passwordSalt);
-  const recoveryKey = generateRecoveryKey();
-  const recoverySalt = crypto.randomBytes(16).toString('hex');
-  const recoveryHash = hashSecret(recoveryKey, recoverySalt);
-
-  const newUser = {
-    id: crypto.randomUUID(),
-    username,
-    email,
-    role: 'admin',
-    passwordSalt,
-    passwordHash,
-    recoverySalt,
-    recoveryHash,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString()
-  };
-
-  users.push(newUser);
-  await writeJsonArray(USERS_FILE, users);
   clearAuthFailures(ip, 'register-admin');
-  await logAuditEvent('ADMIN_REGISTERED', `Administrador criado (${authorizedBy})`, req, username);
+  await logAuditEvent(
+    'ADMIN_REGISTERED',
+    `Administrador criado (${outcome.authorizedBy})`,
+    req,
+    username
+  );
 
-  const { rawToken, csrfToken } = await createSessionForUser(newUser, req, res);
+  const { rawToken, csrfToken } = await createSessionForUser(outcome.newUser, req, res);
   res.status(201).json({
     ok: true,
-    user: { id: newUser.id, username: newUser.username, email: newUser.email, role: newUser.role },
+    user: {
+      id: outcome.newUser.id,
+      username: outcome.newUser.username,
+      email: outcome.newUser.email,
+      role: outcome.newUser.role
+    },
     csrfToken,
     sessionToken: rawToken,
-    recoveryKey
+    recoveryKey: outcome.recoveryKey
   });
 });
 
 app.post('/api/auth/login', async (req, res) => {
   const ip = getClientIp(req);
-  const body = req.body && typeof req.body === 'object' ? req.body : {};
-  const identifier = typeof body.identifier === 'string' ? body.identifier.trim().toLowerCase() : '';
+  const body = isPlainObject(req.body) ? req.body : {};
+  const identifier =
+    typeof body.identifier === 'string' ? body.identifier.trim().toLowerCase().slice(0, 180) : '';
   const password = typeof body.password === 'string' ? body.password : '';
 
   const rate = checkAuthRateLimit(ip, identifier);
   if (rate.blocked) {
     res.setHeader('Retry-After', String(rate.retryAfterSec));
-    await logAuditEvent('LOGIN_LOCKOUT', 'Bloqueio temporário por excesso de tentativas', req, identifier);
+    await logAuditEvent(
+      'LOGIN_LOCKOUT',
+      'Bloqueio temporário por excesso de tentativas',
+      req,
+      identifier
+    );
     return res.status(429).json({
       ok: false,
       error: `Muitas tentativas inválidas. Bloqueio temporário por ${Math.ceil(rate.retryAfterSec / 60)} minuto(s).`
@@ -573,14 +765,13 @@ app.post('/api/auth/login', async (req, res) => {
   const user = users.find((u) => u.username === identifier || u.email === identifier);
 
   if (!user) {
-    // Executa hash fictício para mitigar enumeração por tempo de resposta
-    verifySecret(password, DUMMY_SALT, DUMMY_HASH);
+    await verifySecretAsync(password, TIMING_GUARD_SALT, TIMING_GUARD_HASH);
     recordAuthFailure(ip, identifier);
     await logAuditEvent('LOGIN_FAILED', 'Credenciais inválidas', req, identifier);
     return res.status(401).json({ ok: false, error: 'Usuário ou senha inválidos.' });
   }
 
-  const passwordValid = verifySecret(password, user.passwordSalt, user.passwordHash);
+  const passwordValid = await verifySecretAsync(password, user.passwordSalt, user.passwordHash);
   if (!passwordValid) {
     recordAuthFailure(ip, identifier);
     await logAuditEvent('LOGIN_FAILED', 'Senha incorreta', req, user.username);
@@ -588,7 +779,12 @@ app.post('/api/auth/login', async (req, res) => {
   }
 
   clearAuthFailures(ip, identifier);
-  await logAuditEvent('LOGIN_SUCCESS', 'Sessão autenticada na Estação Terrestre', req, user.username);
+  await logAuditEvent(
+    'LOGIN_SUCCESS',
+    'Sessão autenticada na Estação Terrestre',
+    req,
+    user.username
+  );
 
   const { rawToken, csrfToken } = await createSessionForUser(user, req, res);
   res.json({
@@ -601,19 +797,27 @@ app.post('/api/auth/login', async (req, res) => {
 
 app.post('/api/auth/forgot-password', async (req, res) => {
   const ip = getClientIp(req);
-  const body = req.body && typeof req.body === 'object' ? req.body : {};
-  const identifier = typeof body.identifier === 'string' ? body.identifier.trim().toLowerCase() : '';
-  const recoveryKey = typeof body.recoveryKey === 'string' ? body.recoveryKey.trim().toUpperCase() : '';
+  const body = isPlainObject(req.body) ? req.body : {};
+  const identifier =
+    typeof body.identifier === 'string' ? body.identifier.trim().toLowerCase().slice(0, 180) : '';
+  const recoveryKey =
+    typeof body.recoveryKey === 'string' ? body.recoveryKey.trim().toUpperCase() : '';
   const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
 
   const rate = checkAuthRateLimit(ip, `reset:${identifier}`);
   if (rate.blocked) {
     res.setHeader('Retry-After', String(rate.retryAfterSec));
-    return res.status(429).json({ ok: false, error: 'Muitas tentativas de recuperação. Tente novamente mais tarde.' });
+    return res.status(429).json({
+      ok: false,
+      error: 'Muitas tentativas de recuperação. Tente novamente mais tarde.'
+    });
   }
 
-  if (!identifier || !recoveryKey) {
-    return res.status(400).json({ ok: false, error: 'Informe usuário/e-mail e a chave de recuperação.' });
+  if (!identifier || !recoveryKey || recoveryKey.length > 64) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Informe usuário/e-mail e uma chave de recuperação válida.'
+    });
   }
 
   const pwdErr = validatePasswordStrength(newPassword);
@@ -621,48 +825,70 @@ app.post('/api/auth/forgot-password', async (req, res) => {
     return res.status(400).json({ ok: false, error: pwdErr });
   }
 
-  const users = await readJsonArray(USERS_FILE);
-  const userIdx = users.findIndex((u) => u.username === identifier || u.email === identifier);
+  const resetOutcome = await withFileLock(USERS_FILE, async () => {
+    const users = await readJsonArray(USERS_FILE);
+    const userIdx = users.findIndex((u) => u.username === identifier || u.email === identifier);
 
-  if (userIdx === -1) {
-    verifySecret(recoveryKey, DUMMY_SALT, DUMMY_HASH);
+    if (userIdx === -1) {
+      await verifySecretAsync(recoveryKey, TIMING_GUARD_SALT, TIMING_GUARD_HASH);
+      return { ok: false, reason: 'not_found' };
+    }
+
+    const user = users[userIdx];
+    const validRecovery = await verifySecretAsync(
+      recoveryKey,
+      user.recoverySalt,
+      user.recoveryHash
+    );
+    if (!validRecovery) {
+      return { ok: false, reason: 'invalid_key', username: user.username };
+    }
+
+    const newPasswordSalt = crypto.randomBytes(16).toString('hex');
+    const newPasswordHash = await hashSecretAsync(newPassword, newPasswordSalt);
+    const rotatedRecoveryKey = generateRecoveryKey();
+    const rotatedRecoverySalt = crypto.randomBytes(16).toString('hex');
+    const rotatedRecoveryHash = await hashSecretAsync(rotatedRecoveryKey, rotatedRecoverySalt);
+
+    users[userIdx] = {
+      ...user,
+      passwordSalt: newPasswordSalt,
+      passwordHash: newPasswordHash,
+      recoverySalt: rotatedRecoverySalt,
+      recoveryHash: rotatedRecoveryHash,
+      updatedAt: new Date().toISOString()
+    };
+
+    await writeJsonArrayAtomic(USERS_FILE, users);
+    return { ok: true, user, rotatedRecoveryKey };
+  });
+
+  if (!resetOutcome.ok) {
     recordAuthFailure(ip, `reset:${identifier}`);
-    await logAuditEvent('RESET_FAILED', 'Tentativa de recuperação de senha rejeitada', req, identifier);
+    await logAuditEvent(
+      'RESET_FAILED',
+      resetOutcome.reason === 'not_found'
+        ? 'Tentativa de recuperação de senha rejeitada'
+        : 'Chave de recuperação incorreta',
+      req,
+      resetOutcome.username || identifier
+    );
     return res.status(401).json({ ok: false, error: 'Dados de recuperação inválidos.' });
   }
 
-  const user = users[userIdx];
-  const validRecovery = verifySecret(recoveryKey, user.recoverySalt, user.recoveryHash);
-  if (!validRecovery) {
-    recordAuthFailure(ip, `reset:${identifier}`);
-    await logAuditEvent('RESET_FAILED', 'Chave de recuperação incorreta', req, user.username);
-    return res.status(401).json({ ok: false, error: 'Dados de recuperação inválidos.' });
-  }
-
-  const newPasswordSalt = crypto.randomBytes(16).toString('hex');
-  const newPasswordHash = hashSecret(newPassword, newPasswordSalt);
-  const rotatedRecoveryKey = generateRecoveryKey();
-  const rotatedRecoverySalt = crypto.randomBytes(16).toString('hex');
-  const rotatedRecoveryHash = hashSecret(rotatedRecoveryKey, rotatedRecoverySalt);
-
-  users[userIdx] = {
-    ...user,
-    passwordSalt: newPasswordSalt,
-    passwordHash: newPasswordHash,
-    recoverySalt: rotatedRecoverySalt,
-    recoveryHash: rotatedRecoveryHash,
-    updatedAt: new Date().toISOString()
-  };
-
-  await writeJsonArray(USERS_FILE, users);
-  await revokeUserSessions(user.id);
+  await revokeUserSessions(resetOutcome.user.id);
   clearAuthFailures(ip, `reset:${identifier}`);
-  await logAuditEvent('PASSWORD_RESET', 'Senha redefinida e chave de recuperação rotacionada', req, user.username);
+  await logAuditEvent(
+    'PASSWORD_RESET',
+    'Senha redefinida e chave de recuperação rotacionada',
+    req,
+    resetOutcome.user.username
+  );
 
   res.json({
     ok: true,
     message: 'Senha redefinida com sucesso. Todas as sessões anteriores foram encerradas.',
-    newRecoveryKey: rotatedRecoveryKey
+    newRecoveryKey: resetOutcome.rotatedRecoveryKey
   });
 });
 
@@ -680,26 +906,32 @@ app.post('/api/auth/logout', requireAuth, async (req, res) => {
 });
 
 app.post('/api/admin/invites', requireAuth, requireAdmin, async (req, res) => {
-  const invites = await readJsonArray(INVITES_FILE);
-  const now = Date.now();
-  const activeInvites = invites.filter((inv) => inv.expiresAt > now).slice(0, 10);
-
   const inviteCode = generateInviteCode();
   const codeSalt = crypto.randomBytes(16).toString('hex');
-  const codeHash = hashSecret(inviteCode, codeSalt);
+  const codeHash = await hashSecretAsync(inviteCode, codeSalt);
+  const now = Date.now();
   const expiresAt = now + INVITE_TTL_MS;
 
-  activeInvites.unshift({
-    id: crypto.randomUUID(),
-    role: 'admin',
-    codeSalt,
-    codeHash,
-    createdBy: req.auth.username,
-    expiresAt
+  await withFileLock(INVITES_FILE, async () => {
+    const invites = await readJsonArray(INVITES_FILE);
+    const activeInvites = invites.filter((inv) => inv.expiresAt > now).slice(0, 10);
+    activeInvites.unshift({
+      id: crypto.randomUUID(),
+      role: 'admin',
+      codeSalt,
+      codeHash,
+      createdBy: req.auth.username,
+      expiresAt
+    });
+    await writeJsonArrayAtomic(INVITES_FILE, activeInvites);
   });
 
-  await writeJsonArray(INVITES_FILE, activeInvites);
-  await logAuditEvent('INVITE_CREATED', 'Código de convite admin emitido (validade 15 min)', req, req.auth.username);
+  await logAuditEvent(
+    'INVITE_CREATED',
+    'Código de convite admin emitido (validade 15 min)',
+    req,
+    req.auth.username
+  );
 
   res.status(201).json({
     ok: true,
@@ -725,7 +957,7 @@ app.get('/api/telemetry', requireAuth, async (req, res) => {
   const snr = lastActiveLink.snrDb;
   const rttMs = lastActiveLink.orbital.rttMs;
 
-  const jitterMs = Number(Math.max(0.4, (rttMs * 0.012) + (snr < 5 ? 4.5 : 0.8)).toFixed(2));
+  const jitterMs = Number(Math.max(0.4, rttMs * 0.012 + (snr < 5 ? 4.5 : 0.8)).toFixed(2));
   const packetLossPct = snr < -2 ? 100 : snr < 3 ? 2.4 : snr < 8 ? 0.15 : 0.01;
 
   res.json({
@@ -751,16 +983,19 @@ app.get('/api/telemetry', requireAuth, async (req, res) => {
 });
 
 app.post('/api/link-budget', requireAuth, async (req, res) => {
-  const payload = req.body && typeof req.body === 'object' ? req.body : {};
+  const payload = isPlainObject(req.body) ? req.body : {};
   const result = calculateLinkBudget(payload);
   lastActiveLink = result;
 
   let savedRecord = null;
   if (payload.record === true) {
-    const history = await readJsonArray(HISTORY_FILE);
-    savedRecord = buildHistoryRecord(result, req.auth.username);
-    history.unshift(savedRecord);
-    await writeJsonArray(HISTORY_FILE, history, MAX_HISTORY_ITEMS);
+    savedRecord = await withFileLock(HISTORY_FILE, async () => {
+      const history = await readJsonArray(HISTORY_FILE);
+      const item = buildHistoryRecord(result, req.auth.username);
+      history.unshift(item);
+      await writeJsonArrayAtomic(HISTORY_FILE, history, MAX_HISTORY_ITEMS);
+      return item;
+    });
   }
 
   res.json({ ok: true, ...result, savedRecord });
@@ -772,21 +1007,31 @@ app.get('/api/history', requireAuth, async (req, res) => {
 });
 
 app.post('/api/history', requireAuth, async (req, res) => {
-  const payload = req.body && typeof req.body === 'object' ? req.body : {};
+  const payload = isPlainObject(req.body) ? req.body : {};
   const result = calculateLinkBudget(payload);
   lastActiveLink = result;
 
-  const history = await readJsonArray(HISTORY_FILE);
-  const item = buildHistoryRecord(result, req.auth.username);
-  history.unshift(item);
-  const updated = await writeJsonArray(HISTORY_FILE, history, MAX_HISTORY_ITEMS);
+  const { item, total } = await withFileLock(HISTORY_FILE, async () => {
+    const history = await readJsonArray(HISTORY_FILE);
+    const nextItem = buildHistoryRecord(result, req.auth.username);
+    history.unshift(nextItem);
+    const updated = await writeJsonArrayAtomic(HISTORY_FILE, history, MAX_HISTORY_ITEMS);
+    return { item: nextItem, total: updated.length };
+  });
 
-  res.status(201).json({ ok: true, item, total: updated.length });
+  res.status(201).json({ ok: true, item, total });
 });
 
 app.delete('/api/history', requireAuth, requireAdmin, async (req, res) => {
-  await writeJsonArray(HISTORY_FILE, []);
-  await logAuditEvent('HISTORY_CLEARED', 'Histórico de simulações limpo pelo administrador', req, req.auth.username);
+  await withFileLock(HISTORY_FILE, async () => {
+    await writeJsonArrayAtomic(HISTORY_FILE, []);
+  });
+  await logAuditEvent(
+    'HISTORY_CLEARED',
+    'Histórico de simulações limpo pelo administrador',
+    req,
+    req.auth.username
+  );
   res.json({ ok: true, total: 0, items: [] });
 });
 
@@ -810,7 +1055,7 @@ app.get('/api/network-diagnostics', requireAuth, async (req, res) => {
   try {
     const items = await readJsonArray(HISTORY_FILE);
     historyLen = items.length;
-  } catch (err) {
+  } catch {
     storageOk = false;
   }
   const ioMs = Number(process.hrtime.bigint() - ioStart) / 1e6;
@@ -818,7 +1063,7 @@ app.get('/api/network-diagnostics', requireAuth, async (req, res) => {
     component: 'Persistência Local (/config/history.json)',
     status: storageOk ? 'OK' : 'FALHA',
     latencyMs: Number(ioMs.toFixed(3)),
-    detail: `${historyLen} simulações registradas em disco (permissão 0600)`
+    detail: `${historyLen} simulações registradas em disco (escrita atômica 0600)`
   });
 
   const gwStatus = lastActiveLink.snrDb >= -2 ? 'OK' : 'ALERTA';
@@ -833,7 +1078,8 @@ app.get('/api/network-diagnostics', requireAuth, async (req, res) => {
     component: 'Blindagem Anti-Invasão & Sessão',
     status: 'OK',
     latencyMs: 0.04,
-    detail: 'scrypt + timingSafeEqual · Cookie HttpOnly + CSRF · Bloqueio brute-force (5 tent./15m) · Anti-Prototype Pollution'
+    detail:
+      'scrypt assíncrono + timingSafeEqual · Cookie HttpOnly + CSRF · Bloqueio brute-force IP/conta · Lock atômico anti-TOCTOU'
   });
 
   checks.push({
@@ -856,6 +1102,39 @@ app.get('/api/network-diagnostics', requireAuth, async (req, res) => {
   });
 });
 
-app.listen(PORT, HOST, () => {
-  console.log(`Lontra Sat ativo em http://localhost:${PORT}`);
+// Middleware global para erros não tratados na API sem expor stack trace
+app.use('/api/', (err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  return res.status(500).json({ ok: false, error: 'Erro interno no gateway da estação.' });
+});
+
+async function startServer() {
+  const isProd = process.env.NODE_ENV === 'production';
+  const distDir = path.join(__dirname, 'dist');
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false },
+      appType: 'spa'
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(express.static(distDir, { index: false }));
+    app.use((req, res) => {
+      if (req.path.startsWith('/api/')) {
+        return res.status(404).json({ ok: false, error: 'Rota não encontrada.' });
+      }
+      return res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, HOST, () => {
+    console.log(`Lontra Sat ativo em http://${HOST}:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Falha ao iniciar servidor Lontra Sat:', err);
+  process.exit(1);
 });

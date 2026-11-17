@@ -50,7 +50,10 @@ function calcFsplDb(distanceKm, freqGhz) {
 }
 
 function inferOrbitType(altitudeKm, requestedType) {
-  if (requestedType && ORBIT_PRESETS[requestedType]) {
+  if (
+    typeof requestedType === 'string' &&
+    Object.prototype.hasOwnProperty.call(ORBIT_PRESETS, requestedType)
+  ) {
     return requestedType;
   }
   if (Math.abs(altitudeKm - 35786) <= 150) return 'GEO';
